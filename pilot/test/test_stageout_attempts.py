@@ -49,6 +49,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from pilot.common.errorcodes import ErrorCodes
 from pilot.common.exception import PilotException
 from pilot.control import job as job_module
 from pilot.copytool import rucio as rucio_copytool
@@ -485,6 +486,56 @@ class TestCopyOutTraces(_CopyOutTestCase):
         fspec = self.copy_out([failed('first error'), done('davs', adler32='0a0b0c0d')], summary=True)
         self.assertEqual((fspec.status, fspec.turl), ('transferred', f'davs://se/{fspec.lfn}'))
         self.assertEqual([trace['clientState'] for trace in self.sent_bulk[0]], ['STAGEOUT_ATTEMPT_FAILED', 'DONE'])
+
+
+class TestCopyOutFailureWithSummary(_CopyOutTestCase):
+    """A failed upload with the summary file asked for (the production default) gives the upload error.
+
+    The upload client writes no summary file when the upload fails. A last attempt that ended with a non-zero exit
+    code instead of an exception used to make copy_out() fail with "'str' object has no attribute 'get'" (the
+    missing summary was returned as an empty string), which hid the Rucio error.
+    """
+
+    def test_last_attempt_with_other_error(self):
+        """The Rucio reason of the last attempt is reported, not an AttributeError."""
+        with self.assertRaises(PilotException) as ctx:
+            self.copy_out([failed('first error'), failed('connection reset', 'davs', message='upload broke')], summary=True)
+        self.assertIn('connection reset', str(ctx.exception))
+        self.assertEqual(ctx.exception.get_error_code(), ErrorCodes.STAGEOUTFAILED)
+        self.assertEqual([trace['stateReason'] for trace in self.sent_bulk[0]], ['first error', 'connection reset'])
+
+    def test_unbound_local_error_at_last_attempt(self):
+        """The upload client's UnboundLocalError at the last attempt (no Rucio reason) fails the stage-out."""
+        with self.assertRaises(PilotException) as ctx:
+            self.copy_out([early(UnboundLocalError('a')), early(UnboundLocalError('b'))], summary=True)
+        self.assertIn('rucio upload failed (exit code -1) without a reason', str(ctx.exception))
+        self.assertEqual(ctx.exception.get_error_code(), ErrorCodes.STAGEOUTFAILED)
+
+    def test_unbound_local_error_without_summary(self):
+        """Without the summary file, the exit code without a Rucio reason is not taken as a transferred file either."""
+        with self.assertRaises(PilotException) as ctx:
+            self.copy_out([early(UnboundLocalError('a')), early(UnboundLocalError('b'))])
+        self.assertEqual(ctx.exception.get_error_code(), ErrorCodes.STAGEOUTFAILED)
+
+    def test_ignore_errors(self):
+        """With ignore_errors, the file is marked as failed instead of raising."""
+        _FakeUploadClient.script = [early(UnboundLocalError('a')), early(UnboundLocalError('b'))]
+        fspec = self.fspec()
+        fspec.surl = os.path.join(self.workdir, fspec.lfn)
+        fspec.checksum = {'adler32': '0a0b0c0d'}
+        trace_report = TraceReport(eventType='put_sm', localSite='BNL-OSG2', remoteSite='BNL-OSG2_DATADISK',
+                                   appid='7380000000', workdir=self.workdir)
+        rucio_copytool.copy_out([fspec], trace_report=trace_report, workdir=self.workdir, summary=True, ignore_errors=True)
+        self.assertEqual((fspec.status, fspec.status_code), ('failed', ErrorCodes.STAGEOUTFAILED))
+
+    def test_success_is_unchanged(self):
+        """A successful upload is still transferred."""
+        fspec = self.copy_out([done('davs', adler32='0a0b0c0d')], summary=True)
+        self.assertEqual((fspec.status, fspec.status_code), ('transferred', 0))
+
+    def test_missing_summary_file(self):
+        """A missing summary file gives an empty dictionary."""
+        self.assertEqual(rucio_copytool.get_json_summary(os.path.join(self.workdir, 'rucio_upload.json')), {})
 
 
 class TestCopyOutSingleAttempt(_CopyOutTestCase):

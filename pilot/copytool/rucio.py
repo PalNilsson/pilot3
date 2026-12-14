@@ -595,7 +595,7 @@ def _get_trace(fspec: Any, traces: list) -> list:
     return []
 
 
-def get_json_summary(filename: str) -> str:
+def get_json_summary(filename: str) -> dict:
     """
     Return the content of the JSON summary file created by Rucio.
 
@@ -603,9 +603,10 @@ def get_json_summary(filename: str) -> str:
         filename: path to the JSON summary file.
 
     Returns:
-        Parsed JSON content of the summary file, or empty string if the file does not exist.
+        Parsed JSON content of the summary file, or an empty dictionary if the file does not exist (e.g. after a
+        failed upload).
     """
-    summary_json = ""
+    summary_json = {}
     if os.path.exists(filename):
         with open(filename, 'rb') as f:
             summary_json = json.load(f)
@@ -700,7 +701,7 @@ def copy_out(files: list, **kwargs: dict) -> list:  # noqa: C901
             fspec.turl = dat.get('pfn')
             trace_report.update(url=fspec.turl)
         else:
-            summary_json = ""
+            summary_json = {}
             dat = {}
         protocol = get_protocol(trace_report_out)
         trace_report.update(protocol=protocol)
@@ -709,9 +710,12 @@ def copy_out(files: list, **kwargs: dict) -> list:  # noqa: C901
         # make sure there was no missed failure (only way to deal with this until rucio API has been fixed)
         # (using the timeout decorator prevents the trace_report_out from being updated - rucio API should return
         # the proper error immediately instead of encoding it into a dictionary)
+        # a non-zero exit code without a reason from Rucio (e.g. the upload client's UnboundLocalError at the last attempt)
+        # is a failure too - the file must not end up as transferred
         state_reason = None if not trace_report_out else trace_report_out[0].get('stateReason')
-        if ec and state_reason and not error_msg:
-            error_details = handle_rucio_error(state_reason, trace_report, trace_report_out, fspec, stagein=False)
+        if ec and not error_msg:
+            error_details = handle_rucio_error(state_reason or f'rucio upload failed (exit code {ec}) without a reason',
+                                               trace_report, trace_report_out, fspec, stagein=False)
 
             if not ignore_errors:
                 send_stageout_traces(trace_report, attempts)
