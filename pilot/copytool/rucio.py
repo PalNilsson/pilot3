@@ -46,7 +46,10 @@ from pilot.util.timer import (
     TimedThread,
 )
 from pilot.util.config import config
-from pilot.util.filehandling import rename_xrdlog
+from pilot.util.filehandling import (
+    calculate_checksum,
+    rename_xrdlog,
+)
 from pilot.util.tracereport import (
     TraceReport,
     send_traces
@@ -63,6 +66,9 @@ logger.setLevel(logging.DEBUG)
 # can be disabled for Rucio if allowed to use all RSE for input
 require_replicas = True    ## indicates if given copytool requires input replicas to be resolved
 require_protocols = False  ## indicates if given copytool requires protocols to be resolved first for stage-out
+# the Rucio upload client calculates the checksum of an output file itself, so the pilot does not calculate it before
+# the upload (that is a full extra read of the file, e.g. 60 min for 8.3 GB in PanDA job 7475308084)
+calculates_checksum = True
 tracing_rucio = False      ## should Rucio send the trace?
 FAILED_ATTEMPT_STATES = ('FAILED', 'FAIL_VALIDATE')  # Rucio client states of a failed download attempt
 STAGEIN_ATTEMPT_FAILED = 'STAGEIN_ATTEMPT_FAILED'  # clientState of the trace of a failed download attempt
@@ -718,7 +724,12 @@ def copy_out(files: list, **kwargs: dict) -> list:  # noqa: C901
             trace_report.update(validateStart=time())
             checksum = dat.get(config.File.checksum_type)
             local_checksum = fspec.checksum.get(config.File.checksum_type)
-            if local_checksum and checksum and local_checksum != checksum:
+            if not local_checksum and checksum:
+                # the pilot did not calculate the checksum before the upload (calculates_checksum), use the value that
+                # the upload client calculated from the local file (it is reported to the server with the file info)
+                fspec.checksum[config.File.checksum_type] = checksum
+                logger.info(f'using {config.File.checksum_type} checksum ({checksum}) calculated by the rucio upload client')
+            elif local_checksum and checksum and local_checksum != checksum:
                 msg = f'checksum verification failed: local {local_checksum} != remote {checksum}'
                 logger.warning(msg)
                 fspec.status = 'failed'
@@ -733,6 +744,9 @@ def copy_out(files: list, **kwargs: dict) -> list:  # noqa: C901
             else:
                 logger.warning(f'checksum could not be verified: local checksum ({local_checksum}), remote checksum ({checksum})')
         if not fspec.status_code:
+            # the checksum is reported to the server with the file info - if neither the pilot nor the upload client
+            # summary provided it, calculate it from the local file
+            ensure_checksum(fspec)
             fspec.status_code = 0
             fspec.status = 'transferred'
             trace_report.update(clientState='DONE', stateReason='OK', timeEnd=time())
@@ -740,6 +754,31 @@ def copy_out(files: list, **kwargs: dict) -> list:  # noqa: C901
         send_stageout_traces(trace_report, attempts)
 
     return files
+
+
+def ensure_checksum(fspec: Any) -> None:
+    """Make sure that the file spec of an uploaded file has a checksum.
+
+    If the checksum was neither calculated before the upload (see ``calculates_checksum``) nor found in the upload
+    client summary, it is calculated from the local copy of the file. A failure is logged, not raised, since the file
+    has already been uploaded.
+
+    Args:
+        fspec: File spec of the uploaded file (``surl`` is the local path).
+    """
+    if fspec.checksum.get(config.File.checksum_type):
+        return
+
+    path = fspec.surl or getattr(fspec, 'pfn', None) or os.path.join(fspec.workdir or '', fspec.lfn)
+    try:
+        t0 = time()
+        fspec.checksum[config.File.checksum_type] = calculate_checksum(path, algorithm=config.File.checksum_type)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.error(f'failed to calculate {config.File.checksum_type} checksum for {path}: {exc} '
+                     f'- the file info sent to the server will not contain a checksum')
+    else:
+        logger.info(f'calculated {config.File.checksum_type} checksum ({fspec.checksum[config.File.checksum_type]}) '
+                    f'for {fspec.lfn} after the upload (in {time() - t0:.1f} s)')
 
 
 def record_upload_attempt(attempts: list | None, trace_report_out: list, error: BaseException) -> None:
@@ -1026,6 +1065,8 @@ def _stage_out_api(fspec: Any, summary_file_path: str, trace_report: dict, trace
         _file['guid'] = fspec.guid
 
     logger.info(f'rucio API stage-out dictionary: {_file}')
+    logger.info(f'note: the rucio upload client calculates the adler32 and md5 checksums of the file ({fspec.filesize} B) '
+                f'before the transfer starts')
     logger.info('*** rucio API uploading file (taking over logging) ***')
     logger.debug(f'trace_report_out={trace_report_out}')
     stageout_attempts = get_number_of_attempts()

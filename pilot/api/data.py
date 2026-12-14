@@ -1959,8 +1959,17 @@ class StageOutClient(StagingClient):
             fspec.surl = pfn
             fspec.activity = activity
             if os.path.isfile(pfn) and not fspec.checksum.get(config.File.checksum_type):
-                fspec.checksum[config.File.checksum_type] = calculate_checksum(pfn,
-                                                                               algorithm=config.File.checksum_type)
+                if getattr(copytool, 'calculates_checksum', False):
+                    # the copytool calculates the checksum itself during the upload (one full read of the file less)
+                    self.logger.info(f'skipping local {config.File.checksum_type} calculation for {fspec.lfn} '
+                                     f'({fspec.filesize} B) - it will be calculated by the copytool')
+                else:
+                    self.logger.info(f'calculating {config.File.checksum_type} checksum for {fspec.lfn} ({fspec.filesize} B)')
+                    t0 = time.time()
+                    fspec.checksum[config.File.checksum_type] = calculate_checksum(pfn,
+                                                                                   algorithm=config.File.checksum_type)
+                    self.logger.info(f'{config.File.checksum_type}={fspec.checksum[config.File.checksum_type]} '
+                                     f'(calculated in {time.time() - t0:.1f} s)')
 
         # prepare files (resolve protocol/transfer url)
         if getattr(copytool, 'require_protocols', True) and files:
